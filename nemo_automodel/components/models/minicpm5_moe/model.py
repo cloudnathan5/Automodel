@@ -48,6 +48,8 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
 class MiniCPM5Block(nn.Module):
+    """Single MiniCPM5 decoder block (gated GQA attention + dense MLP or MoE)."""
+
     def __init__(self, layer_idx: int, config: MiniCPM5MoEConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         self.layer_idx = layer_idx
@@ -107,6 +109,8 @@ class MiniCPM5Block(nn.Module):
 
 
 class MiniCPM5MoEModel(nn.Module):
+    """MiniCPM5-MoE transformer backbone (first-k dense layers + routed/shared MoE layers)."""
+
     def __init__(
         self,
         config: MiniCPM5MoEConfig,
