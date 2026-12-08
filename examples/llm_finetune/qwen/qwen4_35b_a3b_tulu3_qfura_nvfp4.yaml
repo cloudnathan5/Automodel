@@ -26,7 +26,11 @@
 # - NVFP4-native frozen cores: the large orthonormal `L` cores are quantized natively to NVFP4
 #   (fp4-e2m1 + fp8-e4m3 block-16 scales + fp32 tensor scale). Dense `L` projections execute natively on
 #   Blackwell FP4 Tensor Cores via `torch.nn.functional.scaled_mm`; MoE experts stay packed in NVFP4 (~18.1 GB
-#   for all 40x256 experts) and run via `NVFP4GroupedMM`.
+#   for all 40x256 experts) and run via fused Triton W4A16 `NVFP4GroupedMM` and fused Triton block-diagonal
+#   QFuRA forward/backward kernels (`_FusedBlockGroupedMM`).
+# - Throughput tip on 96 GB GPUs (RTX PRO 6000): `local_batch_size: 2`, `dataloader.batch_size: 2`,
+#   and `activation_checkpointing: false` fits in ~81 GiB allocated VRAM (~4,250 tok/s, ~79% GPU util).
+#   The defaults below keep `activation_checkpointing: true` so the recipe also fits cleanly on 80 GB GPUs.
 #
 # From the AutoModel repository root:
 #   automodel examples/llm_finetune/qwen/qwen4_35b_a3b_tulu3_qfura_nvfp4.yaml

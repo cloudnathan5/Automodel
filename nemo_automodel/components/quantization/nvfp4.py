@@ -40,6 +40,31 @@ from nemo_automodel.components.quantization.mxfp4 import (
     _FP4_BYTE_TABLE,
     _FP4_E2M1_MIDPOINTS,
 )
+from nemo_automodel.components.quantization.nvfp4_triton import (
+    HAS_TRITON as _HAS_TRITON,
+)
+from nemo_automodel.components.quantization.nvfp4_triton import (
+    triton_dequantize_nvfp4,
+    triton_nvfp4_grouped_mm_bwd_dx,
+    triton_nvfp4_grouped_mm_fwd,
+    triton_quantize_nvfp4_activation,
+)
+
+# Per-device cache for small constant FP4 lookup tables to avoid per-call H2D copies.
+_FP4_CONST_CACHE: dict[tuple[str, torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_cached_const(
+    name: str, tensor: torch.Tensor, device: torch.device, dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    target_dtype = dtype or tensor.dtype
+    key = (name, device, target_dtype)
+    cached = _FP4_CONST_CACHE.get(key)
+    if cached is None:
+        cached = tensor.to(device=device, dtype=target_dtype)
+        _FP4_CONST_CACHE[key] = cached
+    return cached
+
 
 NVFP4_BLOCK_SIZE = 16
 E2M1_MAX = 6.0
@@ -89,13 +114,15 @@ def dequantize_nvfp4(
         raise ValueError(f"scales shape {tuple(scales.shape)} does not match packed {tuple(packed_u8.shape)}")
     if global_scale.shape != tuple(lead_shape):
         raise ValueError(f"global_scale shape {tuple(global_scale.shape)} must equal the row shape {tuple(lead_shape)}")
+    if _HAS_TRITON and packed_u8.is_cuda:
+        return triton_dequantize_nvfp4(packed_u8, scales, global_scale, dtype)
     rows = packed_u8.reshape(-1, k // 2)
     scale_rows = scales.reshape(-1, n_blocks)
     global_rows = global_scale.reshape(-1)
     out = torch.empty((rows.shape[0], k), dtype=dtype, device=packed_u8.device)
     # One gather over the 256-row byte table yields both e2m1 values per byte, interleaved (low, high) so
     # column indices match the original layout. An int32 index halves the index memory of ``.long()``.
-    table = _FP4_BYTE_TABLE.to(device=packed_u8.device, dtype=torch.bfloat16)
+    table = _get_cached_const("byte_table", _FP4_BYTE_TABLE, packed_u8.device, torch.bfloat16)
     step = max(1, _DEQUANT_CHUNK_ELEMS // k)
     for r0 in range(0, rows.shape[0], step):
         chunk = rows[r0 : r0 + step]
@@ -142,7 +169,10 @@ def quantize_nvfp4(
     block_scale = block_scale.clamp(min=E4M3_MIN_SUBNORMAL, max=E4M3_MAX).to(torch.float8_e4m3fn)
     scale = block_scale.to(torch.float32) * global_scale.unsqueeze(-1)  # exact decode scale, [..., K // 16]
     scaled = blocks / scale.unsqueeze(-1)  # nominally in [-6, 6]; block-scale rounding can push |x| slightly past 6
-    magnitude = torch.bucketize(scaled.abs().clamp(max=E2M1_MAX), _FP4_E2M1_MIDPOINTS.to(w.device)).to(torch.uint8)
+    magnitude = torch.bucketize(
+        scaled.abs().clamp(max=E2M1_MAX),
+        _get_cached_const("midpoints", _FP4_E2M1_MIDPOINTS, w.device),
+    ).to(torch.uint8)
     codes = torch.where(scaled < 0, magnitude | 8, magnitude).reshape(*row_shape, k)
     packed = codes[..., 0::2] | (codes[..., 1::2] << 4)  # low nibble = even column
     return packed.contiguous(), block_scale.contiguous(), global_scale.contiguous()
@@ -204,8 +234,17 @@ class NVFP4GroupedMM(torch.autograd.Function):
         Returns:
             Tensor of shape [tokens, out_dim] with the activation dtype.
         """
+        if _HAS_TRITON and x.is_cuda and packed.shape[0] <= 4096:
+            out, tile_expert, tile_m_start, tile_m_end, block_m = triton_nvfp4_grouped_mm_fwd(
+                x, packed, scales, global_scale, offs
+            )
+            ctx.use_triton = True  # type: ignore[attr-defined]
+            ctx.block_m = block_m  # type: ignore[attr-defined]
+            ctx.save_for_backward(packed, scales, global_scale, tile_expert, tile_m_start, tile_m_end)
+            return out
         w_t = dequantize_nvfp4(packed, scales, global_scale, x.dtype)  # [E, N, K]
         out = torch._grouped_mm(x, w_t.transpose(-2, -1), offs=offs)
+        ctx.use_triton = False  # type: ignore[attr-defined]
         ctx.save_for_backward(packed, scales, global_scale, offs)
         return out
 
@@ -222,6 +261,19 @@ class NVFP4GroupedMM(torch.autograd.Function):
             global_scale and offs, which receive no gradient).
         """
         (grad_out,) = grad_outputs
+        if getattr(ctx, "use_triton", False):
+            packed, scales, global_scale, tile_expert, tile_m_start, tile_m_end = ctx.saved_tensors  # type: ignore[misc]
+            grad_x = triton_nvfp4_grouped_mm_bwd_dx(
+                grad_out,
+                packed,
+                scales,
+                global_scale,
+                tile_expert,
+                tile_m_start,
+                tile_m_end,
+                int(ctx.block_m),  # type: ignore[attr-defined]
+            )
+            return grad_x, None, None, None, None
         packed, scales, global_scale, offs = ctx.saved_tensors
         w_t = dequantize_nvfp4(packed, scales, global_scale, grad_out.dtype)  # [E, N, K] == W^T
         grad_x = torch._grouped_mm(grad_out.contiguous(), w_t, offs=offs)
@@ -285,6 +337,8 @@ def quantize_nvfp4_activation(
         raise ValueError(f"quantize_nvfp4_activation expects a 2-D tensor [M, K], got shape {tuple(x.shape)}")
     m, k = x.shape
     _check_last_dim(k)
+    if _HAS_TRITON and x.is_cuda and not stochastic_rounding:
+        return triton_quantize_nvfp4_activation(x)
     xf = x.to(torch.float32)
     amax = xf.abs().amax()
     tensor_scale = torch.where(amax > 0, amax / (E2M1_MAX * E4M3_MAX), torch.ones_like(amax))
@@ -297,7 +351,7 @@ def quantize_nvfp4_activation(
     scaled = blocks / eff_scale.unsqueeze(-1)
     abs_scaled = scaled.abs().clamp(max=E2M1_MAX)
     if stochastic_rounding:
-        levels = _FP4_E2M1_LEVELS.to(device=xf.device)
+        levels = _get_cached_const("levels", _FP4_E2M1_LEVELS, xf.device)
         # Find lower bracket index in [0, 6] so levels[lo] <= abs_scaled <= levels[lo + 1].
         hi_idx = torch.bucketize(abs_scaled, levels, right=False).clamp(min=1, max=7)
         lo_idx = hi_idx - 1
@@ -307,7 +361,10 @@ def quantize_nvfp4_activation(
         choose_hi = torch.rand_like(prob_hi) < prob_hi
         magnitude = torch.where(choose_hi, hi_idx, lo_idx).to(torch.uint8)
     else:
-        magnitude = torch.bucketize(abs_scaled, _FP4_E2M1_MIDPOINTS.to(xf.device)).to(torch.uint8)
+        magnitude = torch.bucketize(
+            abs_scaled,
+            _get_cached_const("midpoints", _FP4_E2M1_MIDPOINTS, xf.device),
+        ).to(torch.uint8)
     codes = torch.where(scaled < 0, magnitude | 8, magnitude).reshape(m, k)
     packed_u8 = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
     packed = packed_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else packed_u8

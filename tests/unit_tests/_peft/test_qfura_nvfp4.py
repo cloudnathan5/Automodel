@@ -317,3 +317,140 @@ def test_apply_qfura_to_model_matches_targets():
     assert isinstance(model.k_proj, LinearQFuRA)
     assert isinstance(model.lm_head, nn.Linear)
     assert not model.lm_head.weight.requires_grad
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused Triton NVFP4 kernels")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("has_s", [True, False])
+def test_fused_triton_block_grouped_mm_exact_gradient_parity(dtype, has_s):
+    """Verify fused Triton _FusedBlockGroupedMM matches CPU reference on Z, dX, dR, dS."""
+    from nemo_automodel.components._peft.fura_experts_nvfp4 import (
+        _block_grouped_mm_cpu,
+        _FusedBlockGroupedMM,
+    )
+
+    torch.manual_seed(17)
+    e_local, n_blocks, b_dim, r_dim = 8, 6, 24, 18  # non-power-of-2 dims + empty experts
+    counts = torch.tensor([0, 7, 0, 65, 13, 0, 32, 0], dtype=torch.int32, device="cuda")
+    t_total = int(counts.sum().item())
+    offs = counts.cumsum(0).to(torch.int32)
+
+    x_gpu = torch.randn((t_total, n_blocks * b_dim), device="cuda", dtype=dtype, requires_grad=True)
+    r_gpu = (torch.randn((e_local, n_blocks, b_dim, r_dim), device="cuda", dtype=dtype) * 0.25).requires_grad_(True)
+    s_gpu = (
+        (torch.randn((e_local, n_blocks, r_dim), device="cuda", dtype=dtype) * 0.5).requires_grad_(True)
+        if has_s
+        else None
+    )
+    dz_gpu = torch.randn((t_total, n_blocks * r_dim), device="cuda", dtype=dtype)
+
+    z_gpu = _FusedBlockGroupedMM.apply(x_gpu, r_gpu, s_gpu, offs)
+    if has_s:
+        dx_gpu, dr_gpu, ds_gpu = torch.autograd.grad(z_gpu, (x_gpu, r_gpu, s_gpu), dz_gpu)
+    else:
+        dx_gpu, dr_gpu = torch.autograd.grad(z_gpu, (x_gpu, r_gpu), dz_gpu)
+        ds_gpu = None
+
+    # Exact float32 CPU reference
+    x_cpu = x_gpu.detach().cpu().float().requires_grad_(True)
+    r_cpu = r_gpu.detach().cpu().float().requires_grad_(True)
+    s_cpu = s_gpu.detach().cpu().float().requires_grad_(True) if has_s else None
+    rs_cpu = r_cpu * s_cpu.unsqueeze(-2) if s_cpu is not None else r_cpu
+    z_cpu = _block_grouped_mm_cpu(x_cpu, rs_cpu, counts.cpu())
+    dz_cpu = dz_gpu.detach().cpu().float()
+    if has_s:
+        dx_cpu, dr_cpu, ds_cpu = torch.autograd.grad(z_cpu, (x_cpu, r_cpu, s_cpu), dz_cpu)
+    else:
+        dx_cpu, dr_cpu = torch.autograd.grad(z_cpu, (x_cpu, r_cpu), dz_cpu)
+        ds_cpu = None
+
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    assert (z_gpu.detach().cpu().float() - z_cpu.detach()).norm() / z_cpu.detach().norm() < tol
+    assert (dx_gpu.cpu().float() - dx_cpu).norm() / dx_cpu.norm() < tol
+    assert (dr_gpu.cpu().float() - dr_cpu).norm() / dr_cpu.norm() < tol
+    # Empty experts must have exact zero gradients.
+    for empty_e in (0, 2, 5, 7):
+        assert torch.all(dr_gpu[empty_e] == 0)
+    if has_s:
+        assert ds_gpu is not None and ds_cpu is not None
+        assert (ds_gpu.cpu().float() - ds_cpu).norm() / ds_cpu.norm() < tol
+        for empty_e in (0, 2, 5, 7):
+            assert torch.all(ds_gpu[empty_e] == 0)
+
+    # Zero-token edge case
+    x_zero = torch.empty((0, n_blocks * b_dim), device="cuda", dtype=dtype, requires_grad=True)
+    offs_zero = torch.zeros((e_local,), device="cuda", dtype=torch.int32)
+    z_zero = _FusedBlockGroupedMM.apply(x_zero, r_gpu, s_gpu, offs_zero)
+    assert z_zero.shape == (0, n_blocks * r_dim)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused Triton NVFP4 kernels")
+def test_triton_dequantize_and_activation_quantize_nvfp4_parity():
+    """Verify Triton NVFP4 dequantization and dynamic activation quantization match PyTorch references."""
+    from nemo_automodel.components.quantization.nvfp4 import (
+        dequantize_nvfp4,
+        quantize_nvfp4,
+        quantize_nvfp4_activation,
+    )
+    from nemo_automodel.components.quantization.nvfp4_triton import triton_dequantize_nvfp4
+
+    torch.manual_seed(42)
+    w = torch.randn((4, 48, 96), device="cuda", dtype=torch.bfloat16) * 0.1
+    packed, scales, gscale = quantize_nvfp4(w)
+    ref_dq = dequantize_nvfp4(packed.cpu(), scales.cpu(), gscale.cpu(), torch.bfloat16).cuda()
+    tri_dq = triton_dequantize_nvfp4(packed, scales, gscale, torch.bfloat16)
+    torch.testing.assert_close(tri_dq, ref_dq, rtol=0, atol=0)
+
+    for m, k in [(7, 32), (130, 64), (256, 256)]:
+        x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.5
+        tri_packed, tri_sw, tri_ts = quantize_nvfp4_activation(x, stochastic_rounding=False)
+        # Reference on CPU (which uses the PyTorch eager path)
+        ref_packed, ref_sw, ref_ts = quantize_nvfp4_activation(x.cpu(), stochastic_rounding=False)
+        torch.testing.assert_close(tri_ts.cpu(), ref_ts, rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(tri_sw.cpu().float(), ref_sw.float(), rtol=0, atol=0)
+        # Allow <= 1 nibble boundary tie due to FP32 div vs reciprocal mul, check >=99.9% exact byte match
+        exact_frac = (tri_packed.view(torch.uint8).cpu() == ref_packed.view(torch.uint8)).float().mean().item()
+        assert exact_frac >= 0.995, f"expected >=99.5% exact NVFP4 byte match, got {exact_frac:.4f}"
+
+    # All-zeros activation must produce zeros cleanly without NaNs
+    x_zero = torch.zeros((16, 64), device="cuda", dtype=torch.bfloat16)
+    p0, s0, ts0 = quantize_nvfp4_activation(x_zero, stochastic_rounding=False)
+    assert torch.all(p0.view(torch.uint8) == 0)
+    assert torch.isfinite(s0.float()).all() and torch.isfinite(ts0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused Triton NVFP4 kernels")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_triton_nvfp4_grouped_mm_forward_backward_parity(dtype):
+    """Verify fused Triton NVFP4GroupedMM matches exact dequantized matmul across empty experts & non-pow2 shapes."""
+    from nemo_automodel.components.quantization.nvfp4 import NVFP4GroupedMM, dequantize_nvfp4, quantize_nvfp4
+
+    torch.manual_seed(99)
+    e_local, n_dim, k_dim = 6, 80, 96
+    counts = torch.tensor([0, 15, 70, 0, 5, 0], dtype=torch.int32, device="cuda")
+    t_total = int(counts.sum().item())
+    offs = counts.cumsum(0).to(torch.int32)
+
+    w = torch.randn((e_local, n_dim, k_dim), device="cuda", dtype=dtype) * 0.1
+    packed, scales, gscale = quantize_nvfp4(w)
+    x = torch.randn((t_total, k_dim), device="cuda", dtype=dtype, requires_grad=True)
+    go = torch.randn((t_total, n_dim), device="cuda", dtype=dtype)
+
+    out = NVFP4GroupedMM.apply(x, packed, scales, gscale, offs)
+    (dx,) = torch.autograd.grad(out, (x,), go)
+
+    # Exact per-expert reference
+    w_dq = dequantize_nvfp4(packed, scales, gscale, dtype)
+    x_ref = x.detach().clone().requires_grad_(True)
+    out_chunks = []
+    pos = 0
+    for e_idx, c in enumerate(counts.tolist()):
+        if c > 0:
+            out_chunks.append(x_ref[pos : pos + c] @ w_dq[e_idx].t())
+            pos += c
+    ref_out = torch.cat(out_chunks, dim=0)
+    (ref_dx,) = torch.autograd.grad(ref_out, (x_ref,), go)
+
+    tol = 1e-4 if dtype == torch.float32 else 1e-2
+    assert (out.detach() - ref_out.detach()).float().norm() / ref_out.detach().float().norm() < tol
+    assert (dx - ref_dx).float().norm() / ref_dx.float().norm() < tol

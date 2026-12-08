@@ -46,7 +46,421 @@ from nemo_automodel.components.quantization.nvfp4 import (
 )
 from nemo_automodel.shared.utils import dtype_from_str
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
 _GROUPED_MM_ALIGN = 16
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _qfura_block_grouped_fwd_kernel(
+        x_ptr,
+        r_ptr,
+        s_ptr,
+        out_ptr,
+        offs_ptr,
+        stride_xt,
+        stride_re,
+        stride_rn,
+        stride_rb,
+        stride_rr,
+        stride_se,
+        stride_sn,
+        stride_sr,
+        stride_ot,
+        B_DIM: tl.constexpr,
+        R_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_S: tl.constexpr,
+        INPUT_PRECISION: tl.constexpr,
+    ):
+        """Fused per-expert block-diagonal forward ``Z[t, blk, :] = (X[t, blk, :] @ R[e, blk]) * S[e, blk]``."""
+        e = tl.program_id(0)
+        blk = tl.program_id(1)
+        start = tl.load(offs_ptr + e - 1) if e > 0 else 0
+        end = tl.load(offs_ptr + e)
+        count = end - start
+        if count <= 0:
+            return
+
+        offs_b = tl.arange(0, BLOCK_B)
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_b = offs_b < B_DIM
+        mask_r = offs_r < R_DIM
+
+        r_tile = tl.load(
+            r_ptr + e * stride_re + blk * stride_rn + offs_b[:, None] * stride_rb + offs_r[None, :] * stride_rr,
+            mask=mask_b[:, None] & mask_r[None, :],
+            other=0.0,
+        )
+        if HAS_S:
+            s_vec = tl.load(
+                s_ptr + e * stride_se + blk * stride_sn + offs_r * stride_sr,
+                mask=mask_r,
+                other=0.0,
+            ).to(tl.float32)
+
+        x_col_base = blk * B_DIM
+        o_col_base = blk * R_DIM
+        out_dtype = out_ptr.dtype.element_ty
+
+        for m0 in range(0, count, BLOCK_M):
+            offs_m = start + m0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < end
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * stride_xt + (x_col_base + offs_b[None, :]),
+                mask=mask_m[:, None] & mask_b[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(x_tile, r_tile, out_dtype=tl.float32, input_precision=INPUT_PRECISION)
+            if HAS_S:
+                acc = acc * s_vec[None, :]
+            tl.store(
+                out_ptr + offs_m[:, None] * stride_ot + (o_col_base + offs_r[None, :]),
+                acc.to(out_dtype),
+                mask=mask_m[:, None] & mask_r[None, :],
+            )
+
+    @triton.jit
+    def _qfura_block_grouped_bwd_dx_kernel(
+        dz_ptr,
+        r_ptr,
+        s_ptr,
+        dx_ptr,
+        offs_ptr,
+        stride_dzt,
+        stride_re,
+        stride_rn,
+        stride_rb,
+        stride_rr,
+        stride_se,
+        stride_sn,
+        stride_sr,
+        stride_dxt,
+        B_DIM: tl.constexpr,
+        R_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_S: tl.constexpr,
+        INPUT_PRECISION: tl.constexpr,
+    ):
+        """Fused per-expert block-diagonal backward ``dX[t, blk, :] = (dZ[t, blk, :] * S[e, blk]) @ R[e, blk]^T``."""
+        e = tl.program_id(0)
+        blk = tl.program_id(1)
+        start = tl.load(offs_ptr + e - 1) if e > 0 else 0
+        end = tl.load(offs_ptr + e)
+        count = end - start
+        if count <= 0:
+            return
+
+        offs_b = tl.arange(0, BLOCK_B)
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_b = offs_b < B_DIM
+        mask_r = offs_r < R_DIM
+
+        r_tile = tl.load(
+            r_ptr + e * stride_re + blk * stride_rn + offs_b[:, None] * stride_rb + offs_r[None, :] * stride_rr,
+            mask=mask_b[:, None] & mask_r[None, :],
+            other=0.0,
+        )
+        dz_dtype = dz_ptr.dtype.element_ty
+        if HAS_S:
+            s_vec = tl.load(
+                s_ptr + e * stride_se + blk * stride_sn + offs_r * stride_sr,
+                mask=mask_r,
+                other=0.0,
+            ).to(tl.float32)
+            rs_t = tl.trans((r_tile.to(tl.float32) * s_vec[None, :]).to(dz_dtype))
+        else:
+            rs_t = tl.trans(r_tile.to(dz_dtype))
+
+        dz_col_base = blk * R_DIM
+        dx_col_base = blk * B_DIM
+        dx_dtype = dx_ptr.dtype.element_ty
+
+        for m0 in range(0, count, BLOCK_M):
+            offs_m = start + m0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < end
+            dz_tile = tl.load(
+                dz_ptr + offs_m[:, None] * stride_dzt + (dz_col_base + offs_r[None, :]),
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(dz_tile, rs_t, out_dtype=tl.float32, input_precision=INPUT_PRECISION)
+            tl.store(
+                dx_ptr + offs_m[:, None] * stride_dxt + (dx_col_base + offs_b[None, :]),
+                acc.to(dx_dtype),
+                mask=mask_m[:, None] & mask_b[None, :],
+            )
+
+    @triton.jit
+    def _qfura_block_grouped_bwd_drs_kernel(
+        x_ptr,
+        dz_ptr,
+        r_ptr,
+        s_ptr,
+        dr_ptr,
+        ds_ptr,
+        offs_ptr,
+        stride_xt,
+        stride_dzt,
+        stride_re,
+        stride_rn,
+        stride_rb,
+        stride_rr,
+        stride_se,
+        stride_sn,
+        stride_sr,
+        B_DIM: tl.constexpr,
+        R_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_S: tl.constexpr,
+        NEED_DR: tl.constexpr,
+        NEED_DS: tl.constexpr,
+        INPUT_PRECISION: tl.constexpr,
+    ):
+        """Fused zero-atomic per-expert block-diagonal weight gradients ``dR`` and ``dS`` in FP32."""
+        e = tl.program_id(0)
+        blk = tl.program_id(1)
+        start = tl.load(offs_ptr + e - 1) if e > 0 else 0
+        end = tl.load(offs_ptr + e)
+        count = end - start
+
+        offs_b = tl.arange(0, BLOCK_B)
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_b = offs_b < B_DIM
+        mask_r = offs_r < R_DIM
+
+        acc = tl.zeros((BLOCK_B, BLOCK_R), dtype=tl.float32)
+        x_col_base = blk * B_DIM
+        dz_col_base = blk * R_DIM
+
+        for m0 in range(0, count, BLOCK_M):
+            offs_m = start + m0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < end
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * stride_xt + (x_col_base + offs_b[None, :]),
+                mask=mask_m[:, None] & mask_b[None, :],
+                other=0.0,
+            )
+            dz_tile = tl.load(
+                dz_ptr + offs_m[:, None] * stride_dzt + (dz_col_base + offs_r[None, :]),
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            )
+            acc += tl.dot(tl.trans(x_tile), dz_tile, out_dtype=tl.float32, input_precision=INPUT_PRECISION)
+
+        if HAS_S:
+            if NEED_DR:
+                s_vec = tl.load(
+                    s_ptr + e * stride_se + blk * stride_sn + offs_r * stride_sr,
+                    mask=mask_r,
+                    other=0.0,
+                ).to(tl.float32)
+                dr_val = acc * s_vec[None, :]
+                tl.store(
+                    dr_ptr
+                    + e * stride_re
+                    + blk * stride_rn
+                    + offs_b[:, None] * stride_rb
+                    + offs_r[None, :] * stride_rr,
+                    dr_val.to(dr_ptr.dtype.element_ty),
+                    mask=mask_b[:, None] & mask_r[None, :],
+                )
+            if NEED_DS:
+                r_tile = tl.load(
+                    r_ptr + e * stride_re + blk * stride_rn + offs_b[:, None] * stride_rb + offs_r[None, :] * stride_rr,
+                    mask=mask_b[:, None] & mask_r[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                ds_val = tl.sum(acc * r_tile, axis=0)
+                tl.store(
+                    ds_ptr + e * stride_se + blk * stride_sn + offs_r * stride_sr,
+                    ds_val.to(ds_ptr.dtype.element_ty),
+                    mask=mask_r,
+                )
+        else:
+            if NEED_DR:
+                tl.store(
+                    dr_ptr
+                    + e * stride_re
+                    + blk * stride_rn
+                    + offs_b[:, None] * stride_rb
+                    + offs_r[None, :] * stride_rr,
+                    acc.to(dr_ptr.dtype.element_ty),
+                    mask=mask_b[:, None] & mask_r[None, :],
+                )
+
+
+class _FusedBlockGroupedMM(torch.autograd.Function):
+    """Fused Triton autograd function for ``z = (x R) * S`` across all experts and input blocks.
+
+    Eliminates the Python loop over ``n_blocks`` calls to ``torch._grouped_mm`` (and its host-side
+    ``offs`` syncs and per-expert GEMM launch overhead on SM120) as well as the ``[E, n, b, r]``
+    ``rs`` intermediate materialization and transposes in both forward and backward.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        permuted_x: torch.Tensor,
+        r_local: torch.Tensor,
+        s_local: torch.Tensor | None,
+        offs: torch.Tensor,
+    ) -> torch.Tensor:
+        x = permuted_x.contiguous()
+        r = r_local.to(x.dtype).contiguous()
+        has_s = s_local is not None
+        s = s_local.to(x.dtype).contiguous() if has_s else x.new_empty(0)
+        offs_i32 = offs.contiguous().to(torch.int32)
+
+        e_local, n_blocks, b_dim, r_dim = r.shape
+        num_tokens = x.shape[0]
+        out = torch.empty((num_tokens, n_blocks * r_dim), dtype=x.dtype, device=x.device)
+        if num_tokens > 0 and e_local > 0:
+            block_b = max(16, triton.next_power_of_2(b_dim))
+            block_r = max(16, triton.next_power_of_2(r_dim))
+            block_m = 64
+            input_precision = "ieee" if x.dtype == torch.float32 else "tf32"
+            _qfura_block_grouped_fwd_kernel[(e_local, n_blocks)](
+                x,
+                r,
+                s,
+                out,
+                offs_i32,
+                x.stride(0),
+                r.stride(0),
+                r.stride(1),
+                r.stride(2),
+                r.stride(3),
+                s.stride(0) if has_s else 0,
+                s.stride(1) if has_s else 0,
+                s.stride(2) if has_s else 0,
+                out.stride(0),
+                B_DIM=b_dim,
+                R_DIM=r_dim,
+                BLOCK_M=block_m,
+                BLOCK_B=block_b,
+                BLOCK_R=block_r,
+                HAS_S=has_s,
+                INPUT_PRECISION=input_precision,
+                num_warps=4,
+                num_stages=2,
+            )
+
+        ctx.save_for_backward(x, r, s, offs_i32)
+        ctx.has_s = has_s
+        ctx.r_orig_dtype = r_local.dtype
+        ctx.s_orig_dtype = s_local.dtype if has_s else None
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, r, s, offs_i32 = ctx.saved_tensors
+        dz = grad_out.contiguous()
+        has_s = ctx.has_s
+        e_local, n_blocks, b_dim, r_dim = r.shape
+        num_tokens = x.shape[0]
+
+        need_dx = ctx.needs_input_grad[0]
+        need_dr = ctx.needs_input_grad[1]
+        need_ds = has_s and ctx.needs_input_grad[2]
+
+        if num_tokens == 0 or e_local == 0:
+            dx = torch.zeros_like(x) if need_dx else None
+            dr = (
+                torch.zeros((e_local, n_blocks, b_dim, r_dim), dtype=ctx.r_orig_dtype, device=x.device)
+                if need_dr
+                else None
+            )
+            ds = torch.zeros((e_local, n_blocks, r_dim), dtype=ctx.s_orig_dtype, device=x.device) if need_ds else None
+            return dx, dr, ds, None
+
+        block_b = max(16, triton.next_power_of_2(b_dim))
+        block_r = max(16, triton.next_power_of_2(r_dim))
+        block_m = 64
+        input_precision = "ieee" if x.dtype == torch.float32 else "tf32"
+
+        dx = None
+        if need_dx:
+            dx = torch.empty_like(x)
+            _qfura_block_grouped_bwd_dx_kernel[(e_local, n_blocks)](
+                dz,
+                r,
+                s,
+                dx,
+                offs_i32,
+                dz.stride(0),
+                r.stride(0),
+                r.stride(1),
+                r.stride(2),
+                r.stride(3),
+                s.stride(0) if has_s else 0,
+                s.stride(1) if has_s else 0,
+                s.stride(2) if has_s else 0,
+                dx.stride(0),
+                B_DIM=b_dim,
+                R_DIM=r_dim,
+                BLOCK_M=block_m,
+                BLOCK_B=block_b,
+                BLOCK_R=block_r,
+                HAS_S=has_s,
+                INPUT_PRECISION=input_precision,
+                num_warps=4,
+                num_stages=2,
+            )
+
+        dr = (
+            torch.empty((e_local, n_blocks, b_dim, r_dim), dtype=ctx.r_orig_dtype, device=x.device) if need_dr else None
+        )
+        ds = torch.empty((e_local, n_blocks, r_dim), dtype=ctx.s_orig_dtype, device=x.device) if need_ds else None
+        if need_dr or need_ds:
+            dr_buf = dr if dr is not None else r
+            ds_buf = ds if ds is not None else s
+            _qfura_block_grouped_bwd_drs_kernel[(e_local, n_blocks)](
+                x,
+                dz,
+                r,
+                s,
+                dr_buf,
+                ds_buf,
+                offs_i32,
+                x.stride(0),
+                dz.stride(0),
+                r.stride(0),
+                r.stride(1),
+                r.stride(2),
+                r.stride(3),
+                s.stride(0) if has_s else 0,
+                s.stride(1) if has_s else 0,
+                s.stride(2) if has_s else 0,
+                B_DIM=b_dim,
+                R_DIM=r_dim,
+                BLOCK_M=block_m,
+                BLOCK_B=block_b,
+                BLOCK_R=block_r,
+                HAS_S=has_s,
+                NEED_DR=need_dr,
+                NEED_DS=need_ds,
+                INPUT_PRECISION=input_precision,
+                num_warps=4,
+                num_stages=2,
+            )
+        return dx, dr, ds, None
 
 
 def _block_grouped_mm_cpu(
@@ -89,10 +503,15 @@ def _block_grouped_mm(
     Returns:
         Projected activations ``[T, n * r]`` in ``permuted_x.dtype``.
     """
+    r_raw = _to_local(r_param)
+    s_raw = _to_local(s_param) if s_param is not None else None
+    if _HAS_TRITON and permuted_x.is_cuda and r_raw.shape[2] <= 128 and r_raw.shape[3] <= 128:
+        return _FusedBlockGroupedMM.apply(permuted_x, r_raw, s_raw, offs)
+
     x_dtype = permuted_x.dtype
-    r_local = _to_local(r_param).to(x_dtype)
-    if s_param is not None:
-        s_local = _to_local(s_param).to(x_dtype)
+    r_local = r_raw.to(x_dtype)
+    if s_raw is not None:
+        s_local = s_raw.to(x_dtype)
         # By linearity, x_k @ (R_k * diag(S_k)) == (x_k @ R_k) * S_k in both forward and backward.
         rs = r_local * s_local.unsqueeze(-2)
     else:
@@ -580,7 +999,7 @@ class GroupedExpertsQFuRANVFP4(_QFuRAExpertMixin, GroupedExperts):
         )
         y = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
 
-        if tokens_per_expert.sum() > 0:
+        if sorted_token_ids.numel() > 0:
             permuted_x = x[sorted_token_ids]
             permuted_probs = sorted_weights.unsqueeze(-1)
             output1 = self._qfura_expert_mm(permuted_x, "gate_and_up_projs", offs, tokens_per_expert)
