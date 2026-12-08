@@ -217,24 +217,34 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 head_vocab_sizes, head_offsets, padded_rows = qwen3_8_flash_next_ngram_layout(
                     config.ngram_vocab_size_base, ngram_heads, config.make_ngram_vocab_size_divisible_by
                 )
+                ple_cpu_offload = bool(getattr(config, "ple_cpu_offload", False))
+                ple_freeze = bool(getattr(config, "ple_freeze", True)) if ple_cpu_offload else False
                 table_config = engram_table_config or Qwen3_8_FlashNextEngramTableConfig(
                     num_embeddings=padded_rows,
                     embedding_dim=config.ple_embed_dim // ngram_heads,
                     initializer_range=config.initializer_range,
+                    cpu_offload=ple_cpu_offload,
+                    freeze=ple_freeze,
                 )
                 distributed = dist.is_available() and dist.is_initialized()
-                if engram_process_group is None and not distributed and engram_table_config is None:
+                if (
+                    not ple_cpu_offload
+                    and engram_process_group is None
+                    and not distributed
+                    and engram_table_config is None
+                ):
                     raise RuntimeError(
                         "The released Qwen3.8-Flash-Next PLE table must be constructed after "
                         "torch.distributed initialization so its rows are owner-sharded. "
-                        "Pass an explicit tiny engram_table_config only for a single-rank test."
+                        "Pass ple_cpu_offload=True to keep the PLE table on host RAM, or pass "
+                        "an explicit tiny engram_table_config only for a single-rank test."
                     )
                 table = table_config.build(
-                    process_group=engram_process_group,
+                    process_group=None if ple_cpu_offload else engram_process_group,
                     dtype=self.model_dtype,
                     # The owner group is the FSDP mesh of the pipeline stage that
-                    # holds this layer; the parallelizer binds it.
-                    bind_owner_group_later=engram_process_group is None and distributed,
+                    # holds this layer; the parallelizer binds it unless offloaded to host RAM.
+                    bind_owner_group_later=(not ple_cpu_offload) and engram_process_group is None and distributed,
                 )
                 ple_embedding = Qwen3_8_FlashNextNGramEmbedding(
                     table,
@@ -681,9 +691,15 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         engram_table_config: Qwen3_8_FlashNextEngramTableConfig | None = None,
         logits_dtype: torch.dtype | None = None,
         moe_overrides: dict[str, Any] | None = None,
+        ple_cpu_offload: bool | None = None,
+        ple_freeze: bool | None = None,
     ) -> None:
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__()
+        if ple_cpu_offload is not None:
+            config.text_config.ple_cpu_offload = bool(ple_cpu_offload)
+        if ple_freeze is not None:
+            config.text_config.ple_freeze = bool(ple_freeze)
         self.config = config
         self.backend = _qwen3_8_flash_next_backend(backend)
         self.model = Qwen3_8_FlashNextModel(
@@ -769,6 +785,10 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             if layer.ple is None:
                 continue
             table = layer.ple.ple_embedding.ngram_embedding
+            if table.cpu_offload:
+                # Host-RAM PLE table stays local on CPU and is excluded from FSDP ownership.
+                parameters.add(table.weight)
+                continue
             parameter = table.parallelize_weight(fsdp_mesh)
             if id(parameter) not in {id(registered) for registered in self.parameters()}:
                 raise RuntimeError("The parallelized Engram DTensor is not registered on the Qwen3.8-Flash-Next model")

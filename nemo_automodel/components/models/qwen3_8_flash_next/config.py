@@ -76,6 +76,8 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         ple_layer_ids: list[int] | None = None,
         ple_embed_dim: int | None = None,
         ple_conv_kernel_size: int = 4,
+        ple_cpu_offload: bool = False,
+        ple_freeze: bool = True,
         ngram_size: int = 3,
         heads_per_ngram: int = 8,
         ngram_vocab_size_base: int = 20000000,
@@ -220,6 +222,8 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         self.ple_layer_ids = ple_layer_ids
         self.ple_embed_dim = ple_embed_dim or hidden_size
         self.ple_conv_kernel_size = ple_conv_kernel_size
+        self.ple_cpu_offload = bool(ple_cpu_offload)
+        self.ple_freeze = bool(ple_freeze)
         self.ngram_size = ngram_size
         self.heads_per_ngram = heads_per_ngram
         self.ngram_vocab_size_base = ngram_vocab_size_base
@@ -346,6 +350,8 @@ class Qwen3_8_FlashNextConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         rope_parameters: dict[str, Any] | None = None,
         architectures: list[str] | None = None,
+        ple_cpu_offload: bool | None = None,
+        ple_freeze: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # The nested text config is authoritative. Older exports may carry a
@@ -368,6 +374,10 @@ class Qwen3_8_FlashNextConfig(PretrainedConfig):
             text_config = Qwen3_8_FlashNextTextConfig(**text_config)
         elif text_config is None:
             text_config = Qwen3_8_FlashNextTextConfig(**text_kwargs)
+        if ple_cpu_offload is not None:
+            text_config.ple_cpu_offload = bool(ple_cpu_offload)
+        if ple_freeze is not None:
+            text_config.ple_freeze = bool(ple_freeze)
 
         self.text_config = text_config
         self.vision_config = vision_config

@@ -15,3 +15,4 @@
 """Compatibility import for the shared PEFT configuration."""
 
 from nemo_automodel.shared.peft_config import PeftConfig as PeftConfig
+from nemo_automodel.shared.peft_config import QFuRAConfig as QFuRAConfig

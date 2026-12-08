@@ -490,9 +490,10 @@ def _get_hf_peft_config(
     except KeyError:
         task_type = "CAUSAL_LM"
 
+    peft_type = str(getattr(peft_config, "peft_type", "lora")).upper()
     config = {
         "task_type": task_type,
-        "peft_type": "LORA",
+        "peft_type": peft_type,
         "r": peft_config.dim,
         "lora_alpha": peft_config.alpha,
         "use_dora": peft_config.use_dora,
@@ -580,8 +581,19 @@ def _check_modules_to_save_cover_exported_tensors(
         ValueError: If a full-weight tensor lies outside every listed module, or a listed
             module has no exported tensor.
     """
+    qfura_suffixes = {
+        "fura_r",
+        "fura_l",
+        "fura_s",
+        "fura_gate_and_up_r",
+        "fura_gate_and_up_s",
+        "fura_down_r",
+        "fura_down_s",
+    }
     full_weights = sorted(
-        name.removeprefix("base_model.model.") for name in exported_tensor_names if "lora_" not in name
+        name.removeprefix("base_model.model.")
+        for name in exported_tensor_names
+        if "lora_" not in name and name.rsplit(".", 1)[-1] not in qfura_suffixes
     )
     uncovered = [name for name in full_weights if not any(name.startswith(f"{m}.") for m in modules_to_save)]
     unbacked = sorted(m for m in modules_to_save if not any(name.startswith(f"{m}.") for name in full_weights))
@@ -730,9 +742,15 @@ def _extract_target_modules(
     model_parts = model if isinstance(model, (list, tuple)) else [model]
     final_target_modules = set()
     for _mp in model_parts:
-        for name, _ in _mp.named_modules():
+        for name, module in _mp.named_modules():
             if "lora" in name.lower():
                 target_name = name.rsplit(".", 1)[0]
+                if target_name.startswith("_orig_mod."):
+                    target_name = target_name[len("_orig_mod.") :]
+                target_name = canonical_parameter_fqn(target_name)
+                final_target_modules.add(target_name)
+            elif hasattr(module, "qfura_trainable_param_names"):
+                target_name = name
                 if target_name.startswith("_orig_mod."):
                     target_name = target_name[len("_orig_mod.") :]
                 target_name = canonical_parameter_fqn(target_name)

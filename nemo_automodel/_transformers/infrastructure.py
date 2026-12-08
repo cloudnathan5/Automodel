@@ -39,6 +39,7 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
     should_install_kv_sharing_holder,
 )
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
+from nemo_automodel.components._peft.fura import apply_qfura_to_model, init_qfura_adapters
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
@@ -184,7 +185,7 @@ def _validate_nvfp4_checkpoint(pretrained_model_name_or_path: str, cache_dir: st
 
 
 def _apply_peft_and_lower_precision(
-    model, tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
+    model, tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer, *, defer_qfura_init=None
 ):
     if peft_config is not None:
         if tp_size > 1:
@@ -195,7 +196,10 @@ def _apply_peft_and_lower_precision(
             logger.info("Disabling Triton with Pipeline Parallelism Enabled.")
             peft_config.use_triton = False
         # Skip freeze here - will do global freeze after checkpoint loading
-        apply_lora_to_linear_modules(model, peft_config, quantization_config=quantization_config, skip_freeze=True)
+        if getattr(peft_config, "peft_type", "lora") == "qfura":
+            apply_qfura_to_model(model, peft_config, skip_freeze=True, defer_init=defer_qfura_init)
+        else:
+            apply_lora_to_linear_modules(model, peft_config, quantization_config=quantization_config, skip_freeze=True)
         if peft_config.expert_weight_format == "mxfp4":
             model = apply_mxfp4_to_moe_experts(model)
         elif peft_config.expert_weight_format == "nvfp4":
@@ -504,8 +508,15 @@ def _apply_trainability_policy(
             each rank owns only part of the hierarchy.
     """
     if peft_enabled:
+        qfura_trainable_ids: set[int] = set()
+        for mod in model.modules():
+            if hasattr(mod, "qfura_trainable_param_names"):
+                for pname in mod.qfura_trainable_param_names():
+                    p = mod._parameters.get(pname)
+                    if p is not None:
+                        qfura_trainable_ids.add(id(p))
         for name, param in model.named_parameters(remove_duplicate=False):
-            param.requires_grad_("lora_" in name)
+            param.requires_grad_(("lora_" in name) or (id(param) in qfura_trainable_ids))
     if freeze_config is not None:
         apply_parameter_freezing(model, freeze_config, strict=strict)
 
@@ -715,7 +726,14 @@ def apply_model_infrastructure(
     peft_ctx = init_empty_weights() if is_meta_device else nullcontext()
     with peft_ctx:
         model = _apply_peft_and_lower_precision(
-            model, mesh.tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
+            model,
+            mesh.tp_size,
+            autopipeline,
+            peft_config,
+            quantization_config,
+            fp8_config,
+            qat_quantizer,
+            defer_qfura_init=bool(is_meta_device or (pretrained_model_name_or_path and load_base_model)),
         )
     validate_nvfp4_resident_experts(
         model,
@@ -915,6 +933,11 @@ def apply_model_infrastructure(
         model,
         checkpoint_loaded=bool(checkpoint_already_loaded or weights_already_loaded or should_load_checkpoint),
     )
+
+    # Finalize any QFuRA modules that were initialized without a checkpoint load (e.g. from_config).
+    if peft_config is not None and getattr(peft_config, "peft_type", "lora") == "qfura":
+        for mp in model.parts if hasattr(model, "parts") else [model]:
+            init_qfura_adapters(mp)
 
     # Checkpoint loading can perform another round of parameter replacement, so
     # re-resolve once more on the final model parts before optimizer construction.

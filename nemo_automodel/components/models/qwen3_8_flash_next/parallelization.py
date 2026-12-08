@@ -40,9 +40,10 @@ class Qwen3_8_FlashNextModelParallelizer(ModelParallelizer):
         Returns:
             The parallelized model.
         """
-        if model.config.text_config.ple_layer_ids:
+        if model.config.text_config.ple_layer_ids and not getattr(model.config.text_config, "ple_cpu_offload", False):
             raise ValueError(
-                "Qwen3.8-Flash-Next with PLE layers requires distributed.ep_size > 1: "
+                "Qwen3.8-Flash-Next with PLE layers requires distributed.ep_size > 1 "
+                "(or ple_cpu_offload=True to keep the PLE table on host RAM): "
                 "only the MoE parallelizer binds the owner-sharded PLE table."
             )
         return super()._apply(model, device_mesh, **kwargs)

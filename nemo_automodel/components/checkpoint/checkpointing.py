@@ -1642,10 +1642,11 @@ class Checkpointer:
         # call, which fills them with recycled GPU memory — values that may
         # differ between successive model builds in the same process.
         for module in model.modules():
+            buf_device = torch.device("cpu") if getattr(module, "cpu_offload", False) else device
             for key in list(module._buffers):
                 buf = module._buffers[key]
                 if buf is not None and buf.device.type == "meta":
-                    module._buffers[key] = torch.empty_like(buf, device=device)
+                    module._buffers[key] = torch.empty_like(buf, device=buf_device)
 
         # HF models set _is_hf_initialized to True after initialization.
         # But because we initialize on meta device, these are erroneously set to True.
@@ -1807,9 +1808,11 @@ class Checkpointer:
                 is_init_step=True,
                 key_mapping=key_mapping,
             )
-            # DoRA magnitudes are derived from the base weight, which only now holds checkpoint values.
-            # An adapter checkpoint restored later still overwrites them.
+            # DoRA magnitudes and QFuRA block-SVD cores are derived from the base weights, which
+            # only now hold checkpoint values. An adapter checkpoint restored later still overwrites
+            # trainable adapter parameters.
             _init_dora_magnitudes(model)
+            _init_qfura_adapters(model)
 
         _reinit_non_persistent_buffers(model, device, model_type=model_type)
 
@@ -2624,6 +2627,8 @@ def to_empty_parameters_only(
     Move parameters to the specified device without copying storage, skipping buffers.
 
     Mirrors torch.nn.Module.to_empty but applies only to parameters, not buffers.
+    Modules that declare ``cpu_offload=True`` (e.g. host-RAM PLE embedding tables) are
+    materialized directly on CPU so GPU VRAM is never allocated for them.
 
     Args:
         model: The module to transform
@@ -2633,7 +2638,12 @@ def to_empty_parameters_only(
     Returns:
         The same module instance
     """
-    return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
+    cpu = torch.device("cpu")
+
+    def _materialize(t: torch.Tensor, *, target_device: torch.device = device) -> torch.Tensor:
+        return torch.empty_like(t, device=target_device, dtype=dtype)
+
+    return _apply(model, _materialize, recurse=recurse, cpu_offload_fn=lambda t: _materialize(t, target_device=cpu))
 
 
 def _record_optimizer_omission(weights_path: str) -> None:
@@ -2797,6 +2807,17 @@ def _init_dora_magnitudes(model: nn.Module) -> None:
             module.init_dora_magnitude()
 
 
+def _init_qfura_adapters(model: nn.Module) -> None:
+    """Finalize deferred QFuRA block-SVD + NVFP4 initialization after base weights are loaded.
+
+    Args:
+        model: Model containing QFuRA modules exposing ``init_fura_from_weights``.
+    """
+    for module in model.modules():
+        if hasattr(module, "init_fura_from_weights"):
+            module.init_fura_from_weights()
+
+
 _MODELS_REQUIRING_BUFFER_REINIT: frozenset[str] = frozenset(
     {
         "bailing_moe",
@@ -2897,7 +2918,7 @@ def _reinit_non_persistent_buffers(model: nn.Module, device: torch.device, model
                 logging.warning(f"Failed to reinitialize position_ids for {name}: {e}")
 
 
-def _apply(module, fn, recurse=True) -> nn.Module:
+def _apply(module, fn, recurse=True, *, cpu_offload_fn=None) -> nn.Module:
     """
     Apply a transformation function to parameters (and gradients) only.
 
@@ -2909,6 +2930,7 @@ def _apply(module, fn, recurse=True) -> nn.Module:
         module: Module whose parameters are to be transformed.
         fn: Callable applied to each parameter (and its gradient).
         recurse: Whether to recurse into child modules.
+        cpu_offload_fn: Optional alternative callable used for modules with ``cpu_offload=True``.
 
     Returns:
         The same module instance after transformation.
@@ -2917,7 +2939,9 @@ def _apply(module, fn, recurse=True) -> nn.Module:
 
     if recurse:
         for child in module.children():
-            _apply(child, fn, recurse=recurse)
+            _apply(child, fn, recurse=recurse, cpu_offload_fn=cpu_offload_fn)
+
+    active_fn = cpu_offload_fn if (cpu_offload_fn is not None and getattr(module, "cpu_offload", False)) else fn
 
     def compute_should_use_set_data(tensor, tensor_applied):
         if torch._has_compatible_shallow_copy_type(tensor, tensor_applied):
@@ -2941,7 +2965,7 @@ def _apply(module, fn, recurse=True) -> nn.Module:
         # track autograd history of `param_applied`, so we have to use
         # `with torch.no_grad():`
         with torch.no_grad():
-            param_applied = fn(param)
+            param_applied = active_fn(param)
         p_should_use_set_data = compute_should_use_set_data(param, param_applied)
 
         # subclasses may have multiple child tensors so we need to use swap_tensors

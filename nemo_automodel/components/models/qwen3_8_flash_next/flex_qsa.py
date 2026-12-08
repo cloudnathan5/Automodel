@@ -237,6 +237,36 @@ def _block_mask_from_membership(
     )
 
 
+@functools.cache
+def _flex_kernel_options(device_index: int, head_dim: int) -> dict[str, int | bool]:
+    """Select FlexAttention Triton kernel options that fit the GPU's shared-memory limit.
+
+    Workstation/consumer GPUs such as RTX PRO 6000 Blackwell (SM120) expose ~99 KB shared memory
+    per SM (``shared_memory_per_block_optin = 101376``), whereas PyTorch's default FlexAttention
+    backward kernel for ``head_dim >= 256`` requests 114,688 bytes. Reducing the backward tiles to
+    32x32 with ``num_stages=1`` keeps the kernel within 99 KB while leaving H100/B200 untouched.
+    """
+    # Below 128 queries FlexAttention switches to its decode kernel, whose
+    # query tile (the next power of two of ``S_q * Hq / Hkv``) does not divide
+    # the 128-row sparse block, so compilation fails for 16 < S_q < 128.
+    options: dict[str, int | bool] = {"FORCE_USE_FLEX_ATTENTION": True}
+    if head_dim >= 256 and torch.cuda.is_available():
+        smem = torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+        if smem < 131072:
+            options.update(
+                {
+                    "BLOCK_M": 64,
+                    "BLOCK_N": 64,
+                    "BLOCK_M1": 32,
+                    "BLOCK_N1": 32,
+                    "BLOCK_M2": 32,
+                    "BLOCK_N2": 32,
+                    "num_stages": 1,
+                }
+            )
+    return options
+
+
 def flex_sparse_gqa_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -286,6 +316,8 @@ def flex_sparse_gqa_attention(
             f"mask=({mask.query_length}, {mask.kv_length}), tensors=({query_length}, {kv_length})"
         )
     block_mask, has_routes = mask.block_mask, mask.has_routes
+    device_idx = query.device.index if query.device.index is not None else 0
+    kernel_options = _flex_kernel_options(device_idx, head_dim) if query.is_cuda else {"FORCE_USE_FLEX_ATTENTION": True}
     output = _compiled_flex()(
         query.permute(0, 2, 1, 3),
         key.permute(0, 2, 1, 3),
@@ -293,10 +325,7 @@ def flex_sparse_gqa_attention(
         block_mask=block_mask,
         scale=scale,
         enable_gqa=True,
-        # Below 128 queries FlexAttention switches to its decode kernel, whose
-        # query tile (the next power of two of ``S_q * Hq / Hkv``) does not divide
-        # the 128-row sparse block, so compilation fails for 16 < S_q < 128.
-        kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
+        kernel_options=kernel_options,
     ).permute(0, 2, 1, 3)
     # Padding-query rows (no real routes) must be exactly zero in both output
     # and gradient, matching the oracle and the padded-gap training contract.

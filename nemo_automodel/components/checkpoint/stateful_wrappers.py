@@ -113,8 +113,26 @@ def _dcp_module_path(path: str) -> str:
 _UNWRAPPABLE_MODULE_TYPES = (torch.nn.ModuleList, torch.nn.ModuleDict, torch.nn.ParameterList, torch.nn.ParameterDict)
 
 
+_QFURA_ADAPTER_PARAM_NAMES = frozenset(
+    {
+        "fura_r",
+        "fura_l",
+        "fura_s",
+        "fura_gate_and_up_r",
+        "fura_gate_and_up_s",
+        "fura_down_r",
+        "fura_down_s",
+    }
+)
+
+
+def _is_peft_adapter_param(name: str) -> bool:
+    """Return whether ``name`` identifies a LoRA or QFuRA adapter parameter."""
+    return ("lora_" in name) or (name.rsplit(".", 1)[-1] in _QFURA_ADAPTER_PARAM_NAMES)
+
+
 def _trainable_non_lora_parameter_names(model_parts: list[torch.nn.Module]) -> set[str]:
-    """Return the DCP state-dict names of trainable parameters that are not LoRA weights.
+    """Return the DCP state-dict names of trainable parameters that are not PEFT adapter weights.
 
     Under PEFT these are parameters ``freeze_config`` made trainable next to the adapters
     (``unfreeze_modules``/``unfreeze_parameters``), which train in full and must be saved
@@ -131,7 +149,7 @@ def _trainable_non_lora_parameter_names(model_parts: list[torch.nn.Module]) -> s
         _dcp_parameter_name(name)
         for part in model_parts
         for name, param in unwrap_ddp_model(part).named_parameters()
-        if param.requires_grad and "lora_" not in name
+        if param.requires_grad and not _is_peft_adapter_param(name)
     }
 
 
@@ -164,7 +182,7 @@ def _select_peft_tensors(
     selected = {
         k: v
         for k, v in model_state_dict.items()
-        if "lora_" in k or k in trainable or k.startswith(full_module_prefixes)
+        if _is_peft_adapter_param(k) or k in trainable or k.startswith(full_module_prefixes)
     }
     missing = trainable - selected.keys()
     if model_state_dict and missing:
@@ -299,9 +317,9 @@ def _trainable_module_layout(model_parts: Sequence[torch.nn.Module]) -> _Trainab
         names_by_parameter: dict[int, list[str]] = {}
         for raw_name, parameter in module.named_parameters(remove_duplicate=False):
             name = _dcp_parameter_name(raw_name)
-            is_lora = "lora_" in name
-            is_full_weight = parameter.requires_grad and not is_lora
-            if is_lora:
+            is_adapter = _is_peft_adapter_param(name)
+            is_full_weight = parameter.requires_grad and not is_adapter
+            if is_adapter:
                 adapted.add(_lora_adapted_module(name))
             if is_full_weight:
                 names_by_parameter.setdefault(id(parameter), []).append(name)
@@ -524,6 +542,21 @@ def _has_expert_parallelism(model: torch.nn.Module) -> bool:
     sharded across EP ranks and DCP's state_dict APIs cannot handle them.
     """
     return any(getattr(m, "ep_size", 1) > 1 for m in model.modules())
+
+
+def _has_mixed_devices(model: torch.nn.Module) -> bool:
+    """Return True if ``model`` spans multiple devices (e.g., CPU-offloaded PLE + GPU layers).
+
+    PyTorch DCP's ``set_model_state_dict`` rejects mixed-device models with
+    ``ValueError("Multiple devices found")`` even when loading GPU-only PEFT adapters.
+    """
+    devices: set[torch.device] = set()
+    for tensor in (*model.parameters(), *model.buffers()):
+        if tensor.dim() > 0 and tensor.device.type != "meta":
+            devices.add(tensor.device)
+            if len(devices) > 1:
+                return True
+    return False
 
 
 def _zeros_like_optimizer_param(param: torch.Tensor) -> torch.Tensor:
@@ -1075,7 +1108,11 @@ class ModelState:
             # own an expert layer, and choosing from local modules would make
             # ranks enter different DCP collectives. Inspect every local model
             # part as a fallback for callers that do not provide the topology.
-            if self.has_expert_parallelism or any(_has_expert_parallelism(part) for part in self.model):
+            if (
+                self.has_expert_parallelism
+                or any(_has_expert_parallelism(part) for part in self.model)
+                or any(_has_mixed_devices(part) for part in self.model)
+            ):
                 for model_part in self.model:
                     _set_peft_state_dict(model_part, state_dict)
                 return
@@ -1110,7 +1147,7 @@ class ModelState:
             model_state_dict.pop(self.lm_head_param_name, None)
 
         if self.is_peft:
-            keys_to_remove = [k for k in model_state_dict.keys() if "lora" in k]
+            keys_to_remove = [k for k in model_state_dict.keys() if "lora" in k or _is_peft_adapter_param(k)]
             for k in keys_to_remove:
                 model_state_dict.pop(k)
 

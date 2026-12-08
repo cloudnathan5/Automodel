@@ -392,6 +392,9 @@ class Qwen3_8_FlashNextEngramTableConfig:
     initializer_range: float = 0.02
     strict_validation: bool = True
     capacity_mode: bool = False
+    cpu_offload: bool = False
+    freeze: bool = False
+    storage_dtype: torch.dtype | None = None
 
     def __post_init__(self) -> None:
         if self.num_embeddings <= 0:
@@ -480,6 +483,10 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         self.embedding_dim = config.embedding_dim
         self.initializer_range = config.initializer_range
         self.strict_validation = config.strict_validation
+        self.cpu_offload = bool(config.cpu_offload)
+        self.freeze = bool(config.freeze)
+        self._output_dtype = dtype or torch.bfloat16
+        self._storage_dtype = config.storage_dtype or self._output_dtype
         # Capacity mode (opt-in, bounded workloads): the padded exchange is sized once from the first lookup and
         # fixed afterwards; every rank sees the same count matrix, so every rank derives the same capacity without
         # a collective on the host value, and a checkpointed forward and its recomputation agree by construction.
@@ -493,8 +500,107 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
             self.num_embeddings_per_rank = 0
         else:
             self._set_owner_geometry(process_group)
-        self.weight = self._new_local_shard(device=device, dtype=dtype, requires_grad=True)
-        self.reset_parameters()
+        alloc_device = torch.device("cpu") if (self.cpu_offload and device is None) else device
+        requires_grad = (not self.freeze) and (self._storage_dtype != torch.float8_e4m3fn)
+        self.weight = self._new_local_shard(device=alloc_device, dtype=self._storage_dtype, requires_grad=requires_grad)
+        if self._storage_dtype == torch.float8_e4m3fn:
+            self.register_buffer(
+                "weight_scale",
+                torch.ones((1,), dtype=torch.float32, device=alloc_device),
+                persistent=True,
+            )
+        else:
+            self.register_buffer("weight_scale", None, persistent=False)
+        if not self.weight.is_meta and self._storage_dtype != torch.float8_e4m3fn:
+            self.reset_parameters()
+
+    def enable_fp8_storage(self, weight_scale: torch.Tensor | None = None) -> None:
+        """Switch the PLE table to compact 1-byte ``float8_e4m3fn`` storage with an FP32 scalar scale.
+
+        Used when loading checkpoints whose PLE shards are FP8 (e.g. ``RadixArk/Qwen4-35B-A3B-NVFP4``),
+        halving CPU RAM from 41.0 GB to 20.5 GB. Lookup dequantizes only the active tokens on GPU.
+        """
+        self._storage_dtype = torch.float8_e4m3fn
+        self.freeze = True
+        target_device = (
+            torch.device("meta")
+            if self.weight.is_meta
+            else (torch.device("cpu") if self.cpu_offload else self.weight.device)
+        )
+        if self.weight.dtype != torch.float8_e4m3fn or self.weight.device != target_device:
+            new_w = torch.empty(self.weight.shape, device=target_device, dtype=torch.float8_e4m3fn)
+            if not self.weight.is_meta and self.weight.numel() > 0:
+                with torch.no_grad():
+                    scale = (
+                        weight_scale.to(dtype=torch.float32)
+                        if weight_scale is not None
+                        else (self.weight.float().abs().amax() / 448.0).clamp_min(1e-12).reshape(1)
+                    )
+                    new_w.copy_(
+                        (self.weight.to(device=target_device, dtype=torch.float32) / scale.to(target_device))
+                        .clamp(-448.0, 448.0)
+                        .to(torch.float8_e4m3fn)
+                    )
+            else:
+                scale = (
+                    weight_scale.to(device=target_device, dtype=torch.float32).reshape(1)
+                    if weight_scale is not None
+                    else torch.ones((1,), dtype=torch.float32, device=target_device)
+                )
+            self.weight = nn.Parameter(new_w, requires_grad=False)
+        else:
+            self.weight.requires_grad_(False)
+            scale = (
+                weight_scale.to(device=target_device, dtype=torch.float32).reshape(1)
+                if weight_scale is not None
+                else torch.ones((1,), dtype=torch.float32, device=target_device)
+            )
+        self.register_buffer("weight_scale", scale, persistent=True)
+
+    def _apply(self, fn, recurse: bool = True):
+        """Keep CPU-offloaded PLE table resident on CPU RAM and preserve FP8 storage dtype."""
+        if not self.cpu_offload and self._storage_dtype != torch.float8_e4m3fn:
+            return super()._apply(fn, recurse=recurse)
+
+        if self.weight is not None:
+            probe = torch.empty(1, device=self.weight.device, dtype=self.weight.dtype)
+            probed = fn(probe)
+            if self.cpu_offload:
+                if self.weight.is_meta and not probed.is_meta:
+                    # Materialize directly on CPU RAM so GPU VRAM is never touched.
+                    self.weight = nn.Parameter(
+                        torch.empty(self.weight.shape, device="cpu", dtype=self._storage_dtype),
+                        requires_grad=self.weight.requires_grad,
+                    )
+                elif not self.weight.is_meta and probed.device.type == "meta":
+                    self.weight = nn.Parameter(
+                        torch.empty(self.weight.shape, device="meta", dtype=self._storage_dtype),
+                        requires_grad=self.weight.requires_grad,
+                    )
+                # Otherwise ignore CUDA moves and dtype casts that would corrupt FP8/CPU storage.
+            elif self._storage_dtype == torch.float8_e4m3fn:
+                if self.weight.is_meta and not probed.is_meta:
+                    self.weight = nn.Parameter(
+                        torch.empty(self.weight.shape, device=probed.device, dtype=torch.float8_e4m3fn),
+                        requires_grad=False,
+                    )
+                elif not self.weight.is_meta and probed.device != self.weight.device:
+                    self.weight = nn.Parameter(
+                        self.weight.detach().to(device=probed.device, dtype=torch.float8_e4m3fn),
+                        requires_grad=False,
+                    )
+
+        ws = self._buffers.get("weight_scale")
+        if ws is not None:
+            probe_s = torch.empty(1, device=ws.device, dtype=torch.float32)
+            probed_s = fn(probe_s)
+            target_dev = torch.device("cpu") if (self.cpu_offload and not probed_s.is_meta) else probed_s.device
+            if ws.is_meta and not probed_s.is_meta:
+                self._buffers["weight_scale"] = torch.ones(ws.shape, device=target_dev, dtype=torch.float32)
+            elif not ws.is_meta:
+                self._buffers["weight_scale"] = ws.to(device=target_dev, dtype=torch.float32)
+
+        return self
 
     def _new_local_shard(
         self,
@@ -643,6 +749,11 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
     def reset_parameters(self) -> None:
         """Initialize the rank-local weight with a finite normal distribution."""
         local_weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        if local_weight.is_meta:
+            return
+        if local_weight.dtype == torch.float8_e4m3fn:
+            local_weight.zero_()
+            return
         nn.init.normal_(local_weight, mean=0.0, std=self.initializer_range)
 
     def _use_capacity_mode(self) -> bool:
@@ -1053,6 +1164,27 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         if self.process_group is None:
             if isinstance(self.weight, DTensor):
                 raise RuntimeError("A single-rank reference Engram table must not carry a distributed weight")
+            if (
+                self.cpu_offload
+                or self.weight.device != flattened_ids.device
+                or self.weight.dtype == torch.float8_e4m3fn
+            ):
+                target_device = flattened_ids.device
+                lookup_ids = flattened_ids.to(device=self.weight.device, non_blocking=False)
+                if self.weight.dtype == torch.float8_e4m3fn:
+                    with torch.no_grad():
+                        raw_u8 = self.weight.view(torch.uint8).index_select(0, lookup_ids)
+                        rows = raw_u8.to(device=target_device, non_blocking=True).view(torch.float8_e4m3fn)
+                        rows_fp32 = rows.to(torch.float32)
+                        if self.weight_scale is not None:
+                            rows_fp32 = rows_fp32 * self.weight_scale.to(device=target_device, dtype=torch.float32)
+                        out = rows_fp32.to(dtype=self._output_dtype)
+                elif not self.weight.requires_grad:
+                    with torch.no_grad():
+                        out = self.weight.index_select(0, lookup_ids).to(device=target_device, non_blocking=True)
+                else:
+                    out = F.embedding(lookup_ids, self.weight).to(device=target_device, non_blocking=True)
+                return out.reshape(*original_shape, self.embedding_dim)
             return F.embedding(flattened_ids, self.weight).reshape(*original_shape, self.embedding_dim)
         if not isinstance(self.weight, DTensor):
             raise RuntimeError(

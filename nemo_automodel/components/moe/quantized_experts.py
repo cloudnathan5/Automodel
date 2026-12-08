@@ -1452,13 +1452,37 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str) -> None:
         with open(hf_quant) as f:
             q = json.load(f).get("quantization", {})
         quant_algo, group_size = q.get("quant_algo"), q.get("group_size")
+        if str(quant_algo).upper() == "MIXED_PRECISION":
+            qlayers = q.get("quantized_layers") or {}
+            expert_entries = [v for k, v in qlayers.items() if isinstance(v, dict) and ".experts" in k]
+            if expert_entries:
+                algos = {str(v.get("quant_algo", "")).upper() for v in expert_entries}
+                sizes = {v.get("group_size") for v in expert_entries if v.get("group_size") is not None}
+                if algos == {"NVFP4"}:
+                    quant_algo = "NVFP4"
+                    group_size = sizes.pop() if len(sizes) == 1 else (None if not sizes else -1)
     elif os.path.exists(config_json):
         with open(config_json) as f:
             q = json.load(f).get("quantization_config") or {}
         quant_algo = q.get("quant_algo")
         groups = q.get("config_groups") or {}
-        sizes = {g.get("weights", {}).get("group_size") for g in groups.values() if isinstance(g, dict)}
-        group_size = sizes.pop() if len(sizes) == 1 else None
+        if str(quant_algo).upper() == "MIXED_PRECISION":
+            expert_groups = [
+                g
+                for g in groups.values()
+                if isinstance(g, dict) and any(".experts" in str(t) for t in (g.get("targets") or ()))
+            ]
+            if expert_groups and all(
+                (g.get("weights") or {}).get("num_bits") == 4
+                and str((g.get("weights") or {}).get("type", "")).lower() == "float"
+                for g in expert_groups
+            ):
+                quant_algo = "NVFP4"
+                sizes = {(g.get("weights") or {}).get("group_size") for g in expert_groups}
+                group_size = sizes.pop() if len(sizes) == 1 else -1
+        else:
+            sizes = {g.get("weights", {}).get("group_size") for g in groups.values() if isinstance(g, dict)}
+            group_size = sizes.pop() if len(sizes) == 1 else None
     if quant_algo is None and group_size is None:
         logger.warning(
             "%s has no hf_quant_config.json / quantization_config: cannot verify it is an NVFP4 (group 16) export",
