@@ -1,0 +1,179 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Single-GPU NVFP4-native QFuRA fine-tuning of OpenBMB MiniCPM5-15B-A2.5B on 16 GB Blackwell GPUs.
+#
+# Hardware target: 1x NVIDIA GeForce RTX 5060 Ti / 5070 Ti / 5080 (16 GB VRAM, SM120) or GB10/PRO 6000.
+#
+# Key architectural choices:
+# - Uses ModelOpt NVFP4 per-expert checkpoint (`quantize_minicpm5_nvfp4.py`, ~10.7 GB on disk):
+#   all 27 x 160 routed MoE experts (13.4B params) load directly into packed NVFP4 (~7.54 GB VRAM)
+#   without ever materializing BF16 experts.
+# - Dense projections (attention Q/K/V/O, layer-0 MLP, shared experts) are converted via fast
+#   Gram-matrix block-SVD into NVFP4 frozen cores (~0.45 GB) executing natively on Blackwell FP4
+#   Tensor Cores (`torch.nn.functional.scaled_mm`), while routed experts run via fused Triton
+#   W4A16 `NVFP4GroupedMM` and fused Triton `_FusedBlockGroupedMM`.
+# - `expert_block_size: 16` (`rank: full`) yields ~202M trainable parameters across all 4,320 experts
+#   and dense layers (~2.4 GB with fused BF16 AdamW), keeping total peak VRAM around ~13 GiB / 16 GiB.
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+seed: 42
+
+step_scheduler:
+  global_batch_size: 8
+  local_batch_size: 1
+  ckpt_every_steps: 50
+  save_checkpoint_every_epoch: false
+  val_every_steps: 50
+  gc_every_steps: 10
+  num_epochs: 1
+  max_steps: 100
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 60
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: openbmb/MiniCPM5-15B-A2.5B
+  trust_remote_code: false
+  torch_dtype: bfloat16
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: sdpa
+    linear: torch
+    rms_norm: torch_fp32
+    experts: torch_mm
+    dispatcher: torch
+    rope_fusion: false
+    fake_balanced_gate: false
+    gate_precision: float32
+    enable_hf_state_dict_adapter: true
+    enable_fsdp_optimizations: false
+
+peft:
+  _target_: nemo_automodel.components._peft.fura.QFuRAConfig
+  target_modules:
+    - "*.self_attn.q_proj"
+    - "*.self_attn.k_proj"
+    - "*.self_attn.v_proj"
+    - "*.self_attn.o_proj"
+    - "*.mlp.gate_proj"
+    - "*.mlp.up_proj"
+    - "*.mlp.down_proj"
+    - "*.mlp.shared_experts.gate_proj"
+    - "*.mlp.shared_experts.up_proj"
+    - "*.mlp.shared_experts.down_proj"
+    - "*.mlp.experts"
+  decomp_mode: output_one_block
+  rank: full
+  train_position: small
+  s_merged_to: keep_trainable
+  convert_mode: svd
+  quant_format: nvfp4
+  nvfp4_compute_mode: auto
+  nvfp4_backward_mode: dequantized
+  nvfp4_stochastic_rounding: true
+  expert_weight_format: nvfp4
+  expert_block_size: 16
+  fura_dtype: bfloat16
+  train_bias: false
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/minicpm5_15b_a2_5b_tulu3_qfura_nvfp4_16gb
+  model_save_format: safetensors
+  save_consolidated: false
+
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: false
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+  ignore_index: -100
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: train[:10000]
+  shuffle_seed: 42
+  seq_length: 2048
+  truncation: true
+  padding: do_not_pad
+  tokenizer:
+    _target_: transformers.AutoTokenizer.from_pretrained
+    pretrained_model_name_or_path: openbmb/MiniCPM5-15B-A2.5B
+    trust_remote_code: false
+
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: train[10000:10128]
+  shuffle_seed: 42
+  seq_length: 2048
+  truncation: true
+  padding: do_not_pad
+  tokenizer:
+    _target_: transformers.AutoTokenizer.from_pretrained
+    pretrained_model_name_or_path: openbmb/MiniCPM5-15B-A2.5B
+    trust_remote_code: false
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 1
+  num_workers: 0
+  shuffle: true
+  drop_last: false
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 256
+
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 1
+  num_workers: 0
+  shuffle: false
+  drop_last: false
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 256
+
+optimizer:
+  _target_: torch.optim.AdamW
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  lr: 2.0e-4
+  weight_decay: 0.0
+  fused: true
+
+lr_scheduler:
+  lr_decay_style: cosine
+  lr_warmup_steps: 5
+  lr_decay_steps: 100
+  min_lr: 2.0e-5
+
+clip_grad_norm:
+  max_norm: 1.0

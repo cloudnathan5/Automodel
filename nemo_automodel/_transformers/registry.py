@@ -370,6 +370,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ),
         ),
         (
+            "MiniCPM5MoEForCausalLM",
+            ("nemo_automodel.components.models.minicpm5_moe.model", "MiniCPM5MoEForCausalLM"),
+        ),
+        (
             "Qwen3MoeForCausalLM",
             ("nemo_automodel.components.models.qwen3_moe.model", "Qwen3MoeForCausalLM"),
         ),
@@ -534,6 +538,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
         "nemo_automodel.components.models.muse_spark.config",
         "MuseSpark1xOmniConfig",
     ),
+    "minicpm5_moe": ("nemo_automodel.components.models.minicpm5_moe.config", "MiniCPM5MoEConfig"),
     "qwen3_8_flash_next": ("nemo_automodel.components.models.qwen3_8_flash_next.config", "Qwen3_8_FlashNextConfig"),
     "qwen3_8_flash_next_text": (
         "nemo_automodel.components.models.qwen3_8_flash_next.config",
